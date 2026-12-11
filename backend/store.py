@@ -2,6 +2,26 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
+
+from .preferences import relative_preference
+
+REVIEW_NOTE = "AI triage is unavailable or returned invalid data. Review the original message manually."
+REQUIRED_DETAILS = {"name": "name", "date_of_birth": "date of birth", "phone": "phone number", "reason": "reason"}
+
+
+def missing_details(details):
+    return [
+        label for field, label in REQUIRED_DETAILS.items()
+        if not isinstance(details.get(field), str) or not details[field].strip()
+    ]
+
+
+def is_emergency(item):
+    return (
+        item["status"] == "escalated" or item["urgency"] == "emergency"
+        or item["details"].get("urgency") == "Emergency"
+    )
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS slots (
@@ -35,6 +55,8 @@ class Store:
     def __init__(self, path, slots):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.path = path
+        self.retry_lock = Lock()
+        self.retries_in_progress = set()
         with self.connect() as db:
             db.executescript(SCHEMA)
             db.executemany(
@@ -67,15 +89,47 @@ class Store:
     def record(self, message, details, urgency, status, note, slot_id=None):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if slot_id and db.execute("SELECT 1 FROM bookings WHERE slot_id = ?", (slot_id,)).fetchone():
-                slot_id = None
-                note = "The suggested slot has just been booked. Review this request manually."
+            slot_id, note = self._available_suggestion(db, slot_id, note)
             cursor = db.execute(
                 """INSERT INTO requests (message, details, urgency, status, note, slot_id)
                    VALUES (?, ?, ?, ?, ?, ?)""",
                 (message, json.dumps(details), urgency, status, note, slot_id),
             )
             return self._get(db, cursor.lastrowid)
+
+    @staticmethod
+    def _available_suggestion(db, slot_id, note):
+        if slot_id and db.execute("SELECT 1 FROM bookings WHERE slot_id = ?", (slot_id,)).fetchone():
+            return None, "The suggested slot has just been booked. Review this request manually."
+        return slot_id, note
+
+    def retry(self, request_id, assess):
+        with self.retry_lock:
+            if request_id in self.retries_in_progress:
+                raise DecisionError("AI triage is already running for this request.")
+            self.retries_in_progress.add(request_id)
+        try:
+            with self.connect() as db:
+                item = self._get(db, request_id)
+                if item is None:
+                    raise KeyError(request_id)
+                if not item["can_retry"]:
+                    raise DecisionError("Only failed AI triage requests can be retried.")
+            details, urgency, status, note, slot_id = assess(item)
+            with self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                slot_id, note = self._available_suggestion(db, slot_id, note)
+                cursor = db.execute(
+                    """UPDATE requests SET details = ?, urgency = ?, status = ?, note = ?, slot_id = ?
+                       WHERE id = ? AND status = 'pending' AND urgency = 'unknown' AND note = ?""",
+                    (json.dumps(details), urgency, status, note, slot_id, request_id, REVIEW_NOTE),
+                )
+                if cursor.rowcount != 1:
+                    raise DecisionError("This request changed while AI triage was running.")
+                return self._get(db, request_id)
+        finally:
+            with self.retry_lock:
+                self.retries_in_progress.remove(request_id)
 
     def list_requests(self):
         with self.connect() as db:
@@ -93,11 +147,15 @@ class Store:
             item = self._get(db, request_id)
             if item is None:
                 raise KeyError(request_id)
+            if is_emergency(item):
+                raise DecisionError("Emergency requests must be escalated and cannot be booked.")
             if decision == "confirm":
                 if item["status"] == "booked":
                     return item
-                if item["status"] != "pending" or not item["slot_id"] or item["urgency"] == "emergency":
+                if item["status"] != "pending" or not item["slot_id"]:
                     raise DecisionError("This request cannot be confirmed.")
+                if not item["can_confirm"]:
+                    raise DecisionError("Complete the mandatory patient details before confirming.")
                 cursor = db.execute(
                     """INSERT INTO bookings (request_id, slot_id) VALUES (?, ?)
                        ON CONFLICT(slot_id) DO NOTHING""",
@@ -127,6 +185,18 @@ class Store:
     def _serialize(row):
         item = dict(row)
         item["details"] = json.loads(item["details"])
+        details = item["details"]
+        if "reference_date" not in details and (original := relative_preference(item["message"])):
+            details.update(preference_text=original, preferred_day=None, preferred_date=None)
+        emergency = is_emergency(item)
+        item["can_confirm"] = bool(
+            not emergency and item["status"] == "pending" and item["slot_id"]
+            and item["urgency"] in {"soon", "routine"} and not missing_details(details)
+        )
+        item["can_retry"] = (
+            not emergency and item["status"] == "pending" and item["urgency"] == "unknown"
+            and not item["slot_id"] and item["note"] == REVIEW_NOTE
+        )
         return item
 
     def _get(self, db, request_id):

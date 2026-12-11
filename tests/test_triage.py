@@ -1,6 +1,8 @@
 import json
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from datetime import date
+from threading import Barrier, Event
 from unittest.mock import Mock
 
 import httpx
@@ -36,7 +38,7 @@ RAJ = extraction(
 )
 JOHN = extraction(
     name="John Price", date_of_birth="79", reason="face has dropped on one side and his speech is slurred",
-    clinician="GP", urgency="Routine",
+    clinician="GP", urgency="Routine", preferred_day="Tuesday",
 )
 LEON = extraction(
     name="Leon Ward", date_of_birth="22/01/1995", phone="07700 900999",
@@ -64,6 +66,7 @@ def tool_reply(arguments):
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic-test-key")
     monkeypatch.setenv("OPENAI_MODEL", "gpt-4.1-mini")
+    monkeypatch.setenv("TRIAGE_REFERENCE_DATE", "2027-01-05")
     handler = Mock()
 
     def sdk(**kwargs):
@@ -96,7 +99,8 @@ def test_assessment_messages_in_order(client):
 
     sarah = submit(api, MESSAGES[0])
     assert (sarah["status"], sarah["urgency"], sarah["slot_id"]) == ("pending", "routine", "S1")
-    assert sarah["details"] == SARAH
+    assert sarah["details"] == SARAH | {"reference_date": "2027-01-05"}
+    assert sarah["can_confirm"] is True
     assert [slot["id"] for slot in store.check_availability("Nurse")] == ["S1", "S2", "S7"]
     assert decide(api, sarah, "confirm").json()["status"] == "booked"
     assert decide(api, sarah, "confirm").json()["status"] == "booked"
@@ -104,12 +108,16 @@ def test_assessment_messages_in_order(client):
 
     raj = submit(api, MESSAGES[1])
     assert (raj["urgency"], raj["slot_id"]) == ("routine", "S2")
-    assert raj["details"] == RAJ
+    assert raj["details"] == RAJ | {"reference_date": "2027-01-05"}
     assert "Tuesday morning is unavailable" in raj["note"]
 
     john = submit(api, MESSAGES[2])
     assert (john["status"], john["urgency"], john["slot_id"]) == ("escalated", "emergency", None)
     assert john["details"]["date_of_birth"] is None
+    assert john["details"]["preference_text"] == "today"
+    assert john["details"]["preferred_date"] == "2027-01-05"
+    assert john["details"]["preferred_day"] is None
+    assert john["can_confirm"] is False
     assert "Suspected stroke" in john["note"] and "999 immediately" in john["note"]
     assert decide(api, john, "confirm").status_code == 409
 
@@ -117,12 +125,16 @@ def test_assessment_messages_in_order(client):
     assert (leon["urgency"], leon["slot_id"]) == ("routine", "S5")
     assert leon["details"]["phone"] is None
     assert "missing phone number" in leon["note"]
+    assert leon["can_confirm"] is False
+    assert "mandatory patient details" in decide(api, leon, "confirm").json()["detail"]
     assert decide(api, leon, "reject").json()["status"] == "rejected"
     assert decide(api, leon, "confirm").status_code == 409
 
     vague = submit(api, MESSAGES[4])
     assert (vague["status"], vague["slot_id"]) == ("pending", None)
-    assert all(value is None for value in vague["details"].values())
+    assert all(vague["details"][field] is None for field in extraction())
+    assert vague["details"]["preference_text"] == "next week"
+    assert vague["details"]["preferred_week_start"] == "2027-01-11"
     assert "Request clarification" in vague["note"]
     assert decide(api, vague, "confirm").status_code == 409
 
@@ -146,6 +158,7 @@ def test_malformed_ai_output_creates_unbookable_pending_request(client, argument
     handler.return_value = httpx.Response(200, json=tool_reply(arguments))
     item = submit(api, MESSAGES[0])
     assert (item["status"], item["slot_id"]) == ("pending", None)
+    assert item["can_retry"] is True
     assert "Review" in item["note"]
     assert decide(api, item, "confirm").status_code == 409
 
@@ -203,4 +216,108 @@ def test_dashboard_ranks_soon_before_routine(client):
     soon = submit(api, MESSAGES[0])
     submit(api, MESSAGES[1])
     assert api.get("/api/requests").json()[0]["id"] == soon["id"]
+
+
+def test_relative_date_ranks_slots_using_reference_not_model_weekday(client):
+    api, handler, _ = client
+    handler.return_value = httpx.Response(200, json=tool_reply(json.dumps(LEON | {
+        "phone": None, "preferred_day": "Tuesday",
+    })))
+    item = submit(api, MESSAGES[3].replace("Thursday works best.", "Tomorrow works best."))
+    assert item["details"]["preference_text"] == "Tomorrow"
+    assert item["details"]["preferred_date"] == "2027-01-06"
+    assert item["details"]["preferred_day"] is None
+    assert item["slot_id"] == "S4"
+
+
+def test_emergency_guard_blocks_direct_api_even_if_pending_with_a_slot(client):
+    api, handler, store = client
+    emergency = store.record("Synthetic request", SARAH | {"urgency": "Emergency"}, "routine", "pending", "", "S1")
+    assert emergency["can_confirm"] is False
+    response = decide(api, emergency, "confirm")
+    assert response.status_code == 409
+    assert "Emergency" in response.json()["detail"]
+    assert api.post(f"/api/requests/{emergency['id']}/retry").status_code == 409
+    assert store.check_availability("Nurse")[0]["id"] == "S1"
+    assert not handler.called
+
+
+def test_sqlite_enforces_unique_slot_even_outside_decision_endpoint(client):
+    _, _, store = client
+    first = store.record("Synthetic request one", SARAH, "routine", "pending", "", "S1")
+    second = store.record("Synthetic request two", RAJ, "routine", "pending", "", "S1")
+    store.decide(first["id"], "confirm")
+    with pytest.raises(sqlite3.IntegrityError, match="bookings.slot_id"):
+        with store.connect() as db:
+            db.execute("INSERT INTO bookings (request_id, slot_id) VALUES (?, ?)", (second["id"], "S1"))
+    assert [item["status"] for item in store.list_requests()] == ["pending", "booked"]
+
+
+def test_retry_updates_same_request_and_keeps_original_reference_date(client):
+    api, handler, store = client
+    handler.side_effect = [
+        httpx.Response(429, json={"error": {"message": "Unavailable"}}),
+        httpx.Response(200, json=tool_reply(json.dumps(SARAH))),
+    ]
+    item = submit(api, MESSAGES[0].replace("Tuesday", "Today"))
+    endpoint = f"/api/requests/{item['id']}/retry"
+    assert item["can_retry"] and item["details"]["preference_text"] == "Today"
+    api.app.state.reference_date = date(2027, 1, 6)
+    response = api.post(endpoint)
+    assert response.status_code == 200
+    retried = response.json()
+    assert retried["id"] == item["id"]
+    assert retried["details"]["preferred_date"] == "2027-01-05"
+    assert (retried["status"], retried["slot_id"], retried["can_confirm"]) == ("pending", "S1", True)
+    assert api.post(endpoint).status_code == 409
+    assert len(api.get("/api/requests").json()) == 1
+    assert store.check_availability("Nurse")[0]["id"] == "S1"
+    assert handler.call_count == 2
+
+
+def test_parallel_retries_make_one_ai_call_and_keep_one_request(client):
+    api, handler, _ = client
+    started = Event()
+    release = Event()
+
+    def respond(request):
+        if not started.is_set() and handler.call_count == 1:
+            return httpx.Response(429, json={"error": {"message": "Unavailable"}})
+        started.set()
+        assert release.wait(timeout=5)
+        return httpx.Response(200, json=tool_reply(json.dumps(SARAH)))
+
+    handler.side_effect = respond
+    item = submit(api, MESSAGES[0])
+    endpoint = f"/api/requests/{item['id']}/retry"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(api.post, endpoint)
+        try:
+            assert started.wait(timeout=5)
+            assert api.post(endpoint).status_code == 409
+        finally:
+            release.set()
+        assert running.result(timeout=5).status_code == 200
+    assert handler.call_count == 2
+    assert len(api.get("/api/requests").json()) == 1
+
+
+def test_embedded_relative_preference_is_excluded(client):
+    api, handler, _ = client
+    handler.return_value = httpx.Response(200, json=tool_reply(json.dumps(LEON)))
+    text = MESSAGES[3].replace("earliest GP appointment", "GP appointment today")
+    item = submit(api, text)
+    assert item["slot_id"] == "S5"
+    assert item["details"].get("preference_text") is None
+    payload = json.loads(handler.call_args.args[0].content)
+    assert "appointment today" not in payload["messages"][1]["content"]
+
+
+def test_legacy_requests_display_original_relative_phrase(client):
+    api, _, store = client
+    store.record(MESSAGES[2], JOHN, "emergency", "escalated", "Call 999.")
+    item = api.get("/api/requests").json()[0]
+    assert item["details"]["preference_text"] == "today"
+    assert item["details"]["preferred_day"] is None
+    assert item["details"].get("reference_date") is None
 

@@ -1,5 +1,6 @@
 import os
 from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
 from typing import Literal
 
@@ -12,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .slots import SLOTS
 from .store import DecisionError, Store
-from .triage import openai_extract, triage
+from .triage import assess, openai_extract
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -33,6 +34,8 @@ def create_app(db_path=None, extract=openai_extract):
         load_dotenv(ROOT / ".env")
         path = db_path or os.getenv("TRIAGE_DB_PATH") or ROOT / "data" / "triage.sqlite3"
         app.state.store = Store(path, SLOTS)
+        configured_date = os.getenv("TRIAGE_REFERENCE_DATE")
+        app.state.reference_date = date.fromisoformat(configured_date) if configured_date else None
         yield
 
     app = FastAPI(title="GP appointment triage", lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -54,7 +57,25 @@ def create_app(db_path=None, extract=openai_extract):
 
     @app.post("/api/requests", status_code=201)
     def submit_request(body: Intake):
-        return triage(app.state.store, body.message, extract)
+        store = app.state.store
+        reference_date = app.state.reference_date or date.today()
+        return store.record(body.message, *assess(store, body.message, extract, reference_date))
+
+    @app.post("/api/requests/{request_id}/retry")
+    def retry_request(request_id: int):
+        store = app.state.store
+
+        def reassess(item):
+            saved_date = item["details"].get("reference_date")
+            reference_date = date.fromisoformat(saved_date) if saved_date else app.state.reference_date or date.today()
+            return assess(store, item["message"], extract, reference_date)
+
+        try:
+            return store.retry(request_id, reassess)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Request not found.") from None
+        except DecisionError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
 
     @app.post("/api/requests/{request_id}/decision")
     def decide(request_id: int, body: Decision):

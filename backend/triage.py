@@ -1,18 +1,20 @@
 import logging
 import os
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Literal
 
 from openai import APIStatusError, OpenAI, OpenAIError
 from openai.types.chat import ChatCompletion
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
+from .preferences import appointment_preference, untrusted_message
+from .store import REVIEW_NOTE, missing_details
+
 logger = logging.getLogger(__name__)
 DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 EMERGENCY_NOTE = "Advise calling 999 immediately."
 STROKE_NOTE = "Suspected stroke. Advise calling 999 immediately."
-REVIEW_NOTE = "AI triage is unavailable or returned invalid data. Review the original message manually."
 ALLOWED_MODELS = {"gpt-4.1-mini", "gpt-4.1-mini-2025-04-14", "gpt-4o-mini", "gpt-4o-mini-2024-07-18"}
 SAFE_API_CODES = {
     "billing_hard_limit_reached", "insufficient_quota", "invalid_api_key",
@@ -130,18 +132,21 @@ def log_triage_failure(error):
         logger.warning("OpenAI triage failed (%s): cause=%s", kind, cause)
 
 
-def check_availability(store, details):
+def check_availability(store, details, preference):
     slots = store.check_availability(details.clinician)
     if not slots:
         return None, f"No {details.clinician} appointments available. Review manually."
 
     def preference_score(slot):
         start = datetime.fromisoformat(slot["starts_at"])
-        matching_day = (
-            start.date().isoformat() == details.preferred_date
-            if details.preferred_date
-            else not details.preferred_day or DAYS[start.weekday()] == details.preferred_day
-        )
+        if week_start := preference.get("preferred_week_start"):
+            monday = date.fromisoformat(week_start)
+            matching_day = monday <= start.date() < monday + timedelta(days=7)
+        elif preferred_date := preference.get("preferred_date", details.preferred_date):
+            matching_day = start.date().isoformat() == preferred_date
+        else:
+            preferred_day = preference.get("preferred_day", details.preferred_day)
+            matching_day = not preferred_day or DAYS[start.weekday()] == preferred_day
         time_band = "morning" if start.hour < 12 else "afternoon"
         matching_time = not details.preferred_time or details.preferred_time == time_band
         return (not matching_day, not matching_time)
@@ -149,7 +154,10 @@ def check_availability(store, details):
     slot = min(slots, key=preference_score)
     if any(preference_score(slot)):
         preference = " ".join(
-            value for value in (details.preferred_date or details.preferred_day, details.preferred_time) if value
+            value for value in (
+                preference.get("preference_text") or details.preferred_date or details.preferred_day,
+                details.preferred_time,
+            ) if value
         )
         return slot["id"], f"{preference.capitalize()} is unavailable. Alternative offered."
     return slot["id"], ""
@@ -175,41 +183,32 @@ def safe_patient_facts(details, message):
     return details
 
 
-def triage(store, message, extract=openai_extract):
-    # Remove explicit role-like blocks before inference and grounding checks.
-    clean_message = re.sub(
-        r"\[\s*(?:system(?: instruction)?|developer(?: instruction)?|assistant)\s*:[^\]]*\]",
-        "",
-        message,
-        flags=re.I,
-    )
+def assess(store, message, extract, reference_date):
+    clean_message = untrusted_message(message)
+    preference = appointment_preference(clean_message, reference_date)
     suspected_stroke = bool(STROKE_FACE.search(clean_message) and STROKE_SPEECH.search(clean_message))
     try:
         details = safe_patient_facts(extract(clean_message), clean_message)
     except (OpenAIError, ValueError) as error:
         log_triage_failure(error)
         if suspected_stroke:
-            return store.record(message, {}, "emergency", "escalated", STROKE_NOTE)
-        return store.record(message, {}, "unknown", "pending", REVIEW_NOTE)
+            return preference, "emergency", "escalated", STROKE_NOTE, None
+        return preference, "unknown", "pending", REVIEW_NOTE, None
+
+    extracted = details.model_dump() | preference
 
     if suspected_stroke or details.urgency == "Emergency":
-        details.urgency = "Emergency"
+        extracted["urgency"] = "Emergency"
         note = STROKE_NOTE if suspected_stroke else EMERGENCY_NOTE
-        return store.record(message, details.model_dump(), "emergency", "escalated", note)
+        return extracted, "emergency", "escalated", note, None
 
     urgency = details.urgency.lower() if details.urgency else "unknown"
-    labels = {"name": "name", "date_of_birth": "date of birth", "phone": "phone number", "reason": "reason"}
-    missing = [label for field, label in labels.items() if not getattr(details, field)]
+    missing = missing_details(extracted)
     clarification = f"Request clarification for missing {', '.join(missing)}." if missing else ""
     if not details.reason or not details.clinician or not details.urgency:
-        return store.record(
-            message, details.model_dump(), urgency, "pending",
-            f"Insufficient information to suggest an appointment. {clarification}".strip(),
-        )
+        return (extracted, urgency, "pending",
+                f"Insufficient information to suggest an appointment. {clarification}".strip(), None)
 
-    slot_id, note = check_availability(store, details)
-    return store.record(
-        message, details.model_dump(), urgency, "pending",
-        " ".join(filter(None, (note, clarification))), slot_id,
-    )
+    slot_id, note = check_availability(store, details, preference)
+    return extracted, urgency, "pending", " ".join(filter(None, (note, clarification))), slot_id
 
