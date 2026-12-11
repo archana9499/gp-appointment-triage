@@ -21,7 +21,11 @@ main { padding: 28px 0 48px; }
 form { display: grid; gap: 10px; margin-top: 14px; }
 form button { justify-self: start; }
 label, dt { font-weight: 650; }
-textarea { width: 100%; min-height: 120px; resize: vertical; border: 1px solid #8a9d92; border-radius: 8px; padding: 12px; color: inherit; font: inherit; }
+input, textarea { width: 100%; border: 1px solid #8a9d92; border-radius: 8px; padding: 12px; color: inherit; font: inherit; }
+textarea { min-height: 120px; resize: vertical; }
+.sign-in { max-width: 420px; margin-inline: auto; }
+.sign-out { margin-left: auto; }
+.global-feedback { width: min(100% - 36px, 420px); margin: 0 auto 24px; }
 button { border: 1px solid #205c47; border-radius: 8px; background: #205c47; color: #fff; font: inherit; font-weight: 650; padding: 8px 15px; cursor: pointer; }
 button:hover:enabled { filter: brightness(.9); }
 button:disabled { opacity: .55; cursor: default; }

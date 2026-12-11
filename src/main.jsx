@@ -5,15 +5,17 @@ import './style.css';
 const statusLabels = { pending: 'Pending', booked: 'Booked', rejected: 'Rejected', escalated: 'Escalated' };
 const urgencyLabels = { emergency: 'Emergency', soon: 'Soon', routine: 'Routine', unknown: 'Unclassified' };
 
-async function request(path, body) {
+async function request(path, body, method = body ? 'POST' : 'GET') {
   const response = await fetch(path, body ? {
-    method: 'POST',
+    method,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-  } : undefined);
+  } : { method });
   if (!response.ok) {
     const result = await response.json().catch(() => ({}));
-    throw new Error(typeof result.detail === 'string' ? result.detail : 'The request could not be completed.');
+    const error = new Error(typeof result.detail === 'string' ? result.detail : 'The request could not be completed.');
+    error.status = response.status;
+    throw error;
   }
   return response.json();
 }
@@ -69,7 +71,7 @@ function RequestCard({ item, decide, retry, busy }) {
   );
 }
 
-function App() {
+function Dashboard({ onSessionExpired }) {
   const [message, setMessage] = useState('');
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -81,7 +83,8 @@ function App() {
     try {
       setItems(await request('/api/requests'));
     } catch (error) {
-      setError(error.message);
+      if (error.status === 401) onSessionExpired();
+      else setError(error.message);
     } finally {
       setLoading(false);
     }
@@ -127,9 +130,7 @@ function App() {
   }
 
   return (
-    <>
-      <header><div className="header-inner"><div className="mark" aria-hidden="true">+</div><h1>GP appointment triage</h1></div></header>
-      <main>
+    <main>
         <section className="intake" aria-labelledby="intake-title">
           <h2 id="intake-title">New request</h2>
           <form onSubmit={submit}>
@@ -153,7 +154,77 @@ function App() {
           {!loading && !error && !items.length && <p className="empty">No requests yet.</p>}
           <div className="queue">{items.map(item => <RequestCard key={item.id} item={item} decide={decide} retry={retry} busy={busy} />)}</div>
         </section>
-      </main>
+    </main>
+  );
+}
+
+function App() {
+  const [staff, setStaff] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    request('/api/session')
+      .then(result => setStaff(result.staff_id))
+      .catch(error => { if (error.status !== 401) setError(error.message); })
+      .finally(() => setLoading(false));
+  }, []);
+
+  async function signIn(event) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    setBusy(true);
+    setError('');
+    try {
+      const result = await request('/api/session', Object.fromEntries(form));
+      setStaff(result.staff_id);
+    } catch (error) {
+      setError(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function signOut() {
+    setBusy(true);
+    setError('');
+    try {
+      await request('/api/session', null, 'DELETE');
+      setStaff(null);
+    } catch (error) {
+      if (error.status === 401) setStaff(null);
+      else setError(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <header>
+        <div className="header-inner">
+          <div className="mark" aria-hidden="true">+</div><h1>GP appointment triage</h1>
+          {staff && <button className="secondary sign-out" disabled={busy} onClick={signOut}>Sign out</button>}
+        </div>
+      </header>
+      {staff ? <Dashboard onSessionExpired={() => setStaff(null)} /> : (
+        <main>
+          {loading ? <p role="status">Checking staff session…</p> : (
+            <section className="intake sign-in" aria-labelledby="sign-in-title">
+              <h2 id="sign-in-title">Staff sign in</h2>
+              <form onSubmit={signIn}>
+                <label htmlFor="username">Username</label>
+                <input id="username" name="username" autoComplete="username" required maxLength={80} disabled={busy} />
+                <label htmlFor="password">Password</label>
+                <input id="password" name="password" type="password" autoComplete="current-password" required maxLength={256} disabled={busy} />
+                <button disabled={busy}>Sign in</button>
+              </form>
+            </section>
+          )}
+        </main>
+      )}
+      {error && <div className="feedback global-feedback"><p role="alert" className="error">{error}</p></div>}
     </>
   );
 }

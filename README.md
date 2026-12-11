@@ -18,6 +18,8 @@ npm run build
 
 Set the supplied `OPENAI_API_KEY` in `.env`. The default `OPENAI_MODEL` is `gpt-4.1-mini`. The server accepts the GPT-4.1 mini and GPT-4o mini model IDs in the allowlist in `backend/triage.py`. Model access depends on the assessment API key. Keep the key server-side.
 
+Set `STAFF_USERNAME` and a unique `STAFF_PASSWORD` of at least 12 characters in `.env` before the first run. Startup creates or updates that staff account, and changing its password revokes its sessions. The database stores salted password hashes and hashed session tokens. Set `STAFF_SECURE_COOKIE=true` when serving over HTTPS. Leave it false for the local HTTP demo.
+
 Set optional `TRIAGE_REFERENCE_DATE` to an ISO calendar date for a repeatable demonstration. For example, `2027-01-01` makes “next week” the week beginning Monday 4 January 2027. Otherwise the app uses the server's local date at intake. Requests retain the original relative phrase and the reference date used to resolve it.
 
 ```powershell
@@ -52,5 +54,5 @@ Use **Retry AI triage** for a failed AI request. Each retry makes one AI call an
 
 Tests run all five messages through FastAPI, the OpenAI SDK with a mocked HTTP transport, and temporary SQLite databases. They also cover relative dates, missing details, emergency API restrictions, retry behaviour, malformed output, API failures, rejection, urgency ordering, and concurrent confirmations. They use no API credits.
 
-This assessment app binds to loopback and has no staff login. Messages and extracted details are stored in local SQLite, and the message sent to OpenAI is used for triage. Keep the demo local and use synthetic messages. The repository ignores the key, databases and local dependency directories.
+This assessment app binds to loopback. Messages and extracted details are stored in local SQLite, and the message sent to OpenAI is used for triage. Keep the demo local and use synthetic messages. The repository ignores credentials, databases and local dependency directories.
 

@@ -1,4 +1,5 @@
 import json
+import secrets
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
@@ -67,6 +68,10 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic-test-key")
     monkeypatch.setenv("OPENAI_MODEL", "gpt-4.1-mini")
     monkeypatch.setenv("TRIAGE_REFERENCE_DATE", "2027-01-05")
+    password = secrets.token_urlsafe(24)
+    monkeypatch.setenv("STAFF_USERNAME", "test-reception")
+    monkeypatch.setenv("STAFF_PASSWORD", password)
+    monkeypatch.setenv("STAFF_SECURE_COOKIE", "false")
     handler = Mock()
 
     def sdk(**kwargs):
@@ -76,6 +81,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(service, "OpenAI", sdk)
     app = create_app(tmp_path / "test.sqlite3")
     with TestClient(app) as api:
+        assert api.post("/api/session", json={"username": "test-reception", "password": password}).status_code == 200
         yield api, handler, app.state.store
 
 
