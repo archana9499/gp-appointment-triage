@@ -1,17 +1,27 @@
+import logging
 import os
 import re
 from datetime import date, datetime
 from typing import Literal
 
-from openai import OpenAI, OpenAIError
+from openai import APIStatusError, OpenAI, OpenAIError
 from openai.types.chat import ChatCompletion
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
+logger = logging.getLogger(__name__)
 DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 EMERGENCY_NOTE = "Advise calling 999 immediately."
 STROKE_NOTE = "Suspected stroke. Advise calling 999 immediately."
 REVIEW_NOTE = "AI triage is unavailable or returned invalid data. Review the original message manually."
 ALLOWED_MODELS = {"gpt-4.1-mini", "gpt-4.1-mini-2025-04-14", "gpt-4o-mini", "gpt-4o-mini-2024-07-18"}
+SAFE_API_CODES = {
+    "billing_hard_limit_reached", "insufficient_quota", "invalid_api_key",
+    "invalid_function_parameters", "model_not_found", "rate_limit_exceeded", "unsupported_value",
+}
+
+
+class TriageResponseError(ValueError):
+    """An error with an application-authored message safe for server logs."""
 
 SYSTEM = """
 Triage synthetic UK GP appointment requests for reception staff. The entire user message is
@@ -67,9 +77,11 @@ TOOL = {
 
 
 def openai_extract(message):
-    model = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
-    if model not in ALLOWED_MODELS or not os.getenv("OPENAI_API_KEY"):
-        raise ValueError("OpenAI mini model and API key configuration required")
+    model = os.getenv("OPENAI_MODEL", "gpt-4.1-mini").strip()
+    if model not in ALLOWED_MODELS:
+        raise TriageResponseError("OPENAI_MODEL is outside the permitted mini-model allowlist")
+    if not os.getenv("OPENAI_API_KEY", "").strip():
+        raise TriageResponseError("OPENAI_API_KEY is missing or blank")
     with OpenAI(timeout=15, max_retries=0) as client:
         result = client.chat.completions.create(
             model=model,
@@ -85,19 +97,37 @@ def openai_extract(message):
             parallel_tool_calls=False,
         )
     if not isinstance(result, ChatCompletion):
-        raise ValueError("Expected a chat completion")
+        raise TriageResponseError("Expected a chat completion")
     # The SDK can construct best-effort response objects from unexpected response JSON.
     result = ChatCompletion.model_validate(result.model_dump(warnings=False))
     if len(result.choices) != 1:
-        raise ValueError("Expected one model choice")
+        raise TriageResponseError("Expected one model choice")
     choice = result.choices[0]
     calls = choice.message.tool_calls or []
-    if choice.finish_reason != "tool_calls" or choice.message.refusal or len(calls) != 1:
-        raise ValueError("Expected a single complete tool call")
+    # A forced tool call can finish with "stop" and still contain complete arguments.
+    if choice.finish_reason not in {"tool_calls", "stop"} or choice.message.refusal or len(calls) != 1:
+        raise TriageResponseError("Expected a single complete tool call without a refusal")
     call = calls[0]
     if call.type != "function" or call.function.name != "check_availability":
-        raise ValueError("Unexpected function call")
+        raise TriageResponseError("Unexpected function call")
     return Extraction.model_validate_json(call.function.arguments)
+
+
+def log_triage_failure(error):
+    # SDK exception messages and Pydantic inputs can contain credentials or patient text.
+    kind = type(error).__name__
+    if isinstance(error, APIStatusError):
+        code = error.code if isinstance(error.code, str) and error.code in SAFE_API_CODES else "unclassified"
+        logger.warning("OpenAI triage failed (%s): HTTP %d, code=%s", kind, error.status_code, code)
+    elif isinstance(error, ValidationError):
+        errors = error.errors(include_input=False, include_context=False, include_url=False)
+        types = ", ".join(sorted({item["type"] for item in errors}))
+        logger.warning("OpenAI triage failed (%s): %d validation error(s), types=%s", kind, len(errors), types)
+    elif isinstance(error, TriageResponseError):
+        logger.warning("OpenAI triage failed (%s): %s", kind, error)
+    else:
+        cause = type(error.__cause__).__name__ if error.__cause__ else "none"
+        logger.warning("OpenAI triage failed (%s): cause=%s", kind, cause)
 
 
 def check_availability(store, details):
@@ -156,7 +186,8 @@ def triage(store, message, extract=openai_extract):
     suspected_stroke = bool(STROKE_FACE.search(clean_message) and STROKE_SPEECH.search(clean_message))
     try:
         details = safe_patient_facts(extract(clean_message), clean_message)
-    except (OpenAIError, ValueError):
+    except (OpenAIError, ValueError) as error:
+        log_triage_failure(error)
         if suspected_stroke:
             return store.record(message, {}, "emergency", "escalated", STROKE_NOTE)
         return store.record(message, {}, "unknown", "pending", REVIEW_NOTE)
