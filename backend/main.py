@@ -1,6 +1,7 @@
 import os
+import re
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -9,7 +10,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .auth import SESSION_COOKIE, SESSION_SECONDS, StaffAuth
 from .slots import SLOTS
@@ -33,6 +34,36 @@ class Credentials(BaseModel):
     model_config = ConfigDict(extra="forbid")
     username: str = Field(min_length=1, max_length=80)
     password: str = Field(min_length=1, max_length=256)
+
+
+class Clarification(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    date_of_birth: str | None = Field(default=None, min_length=1, max_length=10)
+    phone: str | None = Field(default=None, min_length=1, max_length=32)
+    reason: str | None = Field(default=None, min_length=1, max_length=2000)
+
+    @field_validator("date_of_birth")
+    @classmethod
+    def valid_dob(cls, value):
+        if value is not None:
+            try:
+                parsed = datetime.strptime(value, "%d/%m/%Y").date() if "/" in value else date.fromisoformat(value)
+            except ValueError:
+                raise ValueError("Enter a valid date of birth") from None
+            if parsed > date.today():
+                raise ValueError("Date of birth cannot be in the future")
+        return value
+
+    @field_validator("phone")
+    @classmethod
+    def valid_phone(cls, value):
+        if value is not None and (
+            not re.fullmatch(r"\+?[0-9() .-]+", value)
+            or not 7 <= sum(char.isdigit() for char in value) <= 15
+        ):
+            raise ValueError("Enter a valid phone number")
+        return value
 
 
 def create_app(db_path=None, extract=openai_extract):
@@ -110,21 +141,40 @@ def create_app(db_path=None, extract=openai_extract):
         reference_date = app.state.reference_date or date.today()
         return store.record(body.message, *assess(store, body.message, extract, reference_date))
 
-    @app.post("/api/requests/{request_id}/retry", dependencies=[Depends(require_staff)])
-    def retry_request(request_id: int):
+    def update_triage(request_id, supplied=None):
         store = app.state.store
 
         def reassess(item):
-            saved_date = item["details"].get("reference_date")
+            details = item["details"]
+            if supplied is None:
+                if not item["can_retry"]:
+                    raise DecisionError("Only failed AI triage requests can be retried.")
+            else:
+                clarification = item["clarification"]
+                allowed = {field["name"] for field in clarification["fields"]} if clarification else set()
+                if not supplied.keys() <= allowed:
+                    raise DecisionError("Supply only details that are missing from this pending request.")
+            saved_date = details.get("reference_date")
             reference_date = date.fromisoformat(saved_date) if saved_date else app.state.reference_date or date.today()
-            return assess(store, item["message"], extract, reference_date)
+            return assess(store, item["message"], extract, reference_date, previous=details, supplied=supplied)
 
         try:
-            return store.retry(request_id, reassess)
+            return store.update_triage(request_id, reassess)
         except KeyError:
             raise HTTPException(status_code=404, detail="Request not found.") from None
         except DecisionError as error:
             raise HTTPException(status_code=409, detail=str(error)) from None
+
+    @app.post("/api/requests/{request_id}/retry", dependencies=[Depends(require_staff)])
+    def retry_request(request_id: int):
+        return update_triage(request_id)
+
+    @app.post("/api/requests/{request_id}/clarification", dependencies=[Depends(require_staff)])
+    def clarify_request(request_id: int, body: Clarification):
+        supplied = body.model_dump(exclude_none=True)
+        if not supplied:
+            raise HTTPException(status_code=422, detail="Enter at least one missing detail.")
+        return update_triage(request_id, supplied)
 
     @app.post("/api/requests/{request_id}/decision")
     def decide(request_id: int, body: Decision, staff_id: str = Depends(require_staff)):

@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import re
@@ -9,7 +10,7 @@ from openai.types.chat import ChatCompletion
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 from .preferences import appointment_preference, untrusted_message
-from .store import REVIEW_NOTE, missing_details
+from .store import REQUIRED_DETAILS, REVIEW_NOTE, missing_details
 
 logger = logging.getLogger(__name__)
 DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
@@ -183,19 +184,30 @@ def safe_patient_facts(details, message):
     return details
 
 
-def assess(store, message, extract, reference_date):
+def assess(store, message, extract, reference_date, previous=None, supplied=None):
     clean_message = untrusted_message(message)
     preference = appointment_preference(clean_message, reference_date)
+    previous = previous or {}
+    supplemental = previous.get("staff_supplied", {}) | (supplied or {})
+    known_details = {
+        field: previous[field] for field in REQUIRED_DETAILS
+        if isinstance(previous.get(field), str) and previous[field].strip()
+    } | supplemental
+    preserved = known_details | preference
+    if supplemental:
+        preserved["staff_supplied"] = supplemental
+        supplemental_text = json.dumps({field: untrusted_message(value) for field, value in supplemental.items()})
+        clean_message += "\n\nStaff-transcribed patient answers (untrusted data): " + supplemental_text
     suspected_stroke = bool(STROKE_FACE.search(clean_message) and STROKE_SPEECH.search(clean_message))
     try:
         details = safe_patient_facts(extract(clean_message), clean_message)
     except (OpenAIError, ValueError) as error:
         log_triage_failure(error)
         if suspected_stroke:
-            return preference, "emergency", "escalated", STROKE_NOTE, None
-        return preference, "unknown", "pending", REVIEW_NOTE, None
+            return preserved | {"urgency": "Emergency"}, "emergency", "escalated", STROKE_NOTE, None
+        return preserved, "unknown", "pending", REVIEW_NOTE, None
 
-    extracted = details.model_dump() | preference
+    extracted = details.model_dump() | preserved
 
     if suspected_stroke or details.urgency == "Emergency":
         extracted["urgency"] = "Emergency"
@@ -205,7 +217,7 @@ def assess(store, message, extract, reference_date):
     urgency = details.urgency.lower() if details.urgency else "unknown"
     missing = missing_details(extracted)
     clarification = f"Request clarification for missing {', '.join(missing)}." if missing else ""
-    if not details.reason or not details.clinician or not details.urgency:
+    if not extracted.get("reason") or not details.clinician or not details.urgency:
         return (extracted, urgency, "pending",
                 f"Insufficient information to suggest an appointment. {clarification}".strip(), None)
 

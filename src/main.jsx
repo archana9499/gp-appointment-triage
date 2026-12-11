@@ -20,7 +20,56 @@ async function request(path, body, method = body ? 'POST' : 'GET') {
   return response.json();
 }
 
-function RequestCard({ item, decide, retry, busy }) {
+function ClarificationForm({ item, clarify, busy }) {
+  const [copyStatus, setCopyStatus] = useState('');
+  const { fields, message } = item.clarification;
+  const idPrefix = 'clarification-' + item.id;
+
+  async function copyMessage() {
+    try {
+      await navigator.clipboard.writeText(message);
+      setCopyStatus('Clarification copied.');
+    } catch {
+      setCopyStatus('Select the message and copy it manually.');
+    }
+  }
+
+  async function submit(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const answers = Object.fromEntries(
+      Array.from(new FormData(form), ([key, value]) => [key, value.trim()]).filter(([, value]) => value),
+    );
+    if (await clarify(item.id, answers)) form.reset();
+  }
+
+  return (
+    <details>
+      <summary>Request missing details</summary>
+      <label htmlFor={idPrefix + '-message'}>Patient clarification message</label>
+      <textarea id={idPrefix + '-message'} readOnly value={message} />
+      <button type="button" className="secondary" onClick={copyMessage}>Copy clarification</button>
+      <p role="status">{copyStatus}</p>
+      <form onSubmit={submit} aria-label="Supply missing patient details">
+        {fields.map(field => {
+          const id = idPrefix + '-' + field.name;
+          const type = { date_of_birth: 'date', phone: 'tel' }[field.name] || 'text';
+          return (
+            <div key={field.name}>
+              <label htmlFor={id}>{field.label[0].toUpperCase() + field.label.slice(1)}</label>
+              {field.name === 'reason'
+                ? <textarea id={id} name={field.name} maxLength={2000} disabled={busy} />
+                : <input id={id} name={field.name} type={type} maxLength={field.name === 'phone' ? 32 : 160} disabled={busy} />}
+            </div>
+          );
+        })}
+        <button type="submit" disabled={busy}>Save and re-triage</button>
+      </form>
+    </details>
+  );
+}
+
+function RequestCard({ item, decide, retry, clarify, busy }) {
   const data = item.details;
   const preference = [
     data.preference_text || data.preferred_date || data.preferred_day,
@@ -73,6 +122,7 @@ function RequestCard({ item, decide, retry, busy }) {
           </ul>
         </details>
       )}
+      {item.clarification && !isEmergency && <ClarificationForm item={item} clarify={clarify} busy={busy} />}
       {item.status === 'pending' && !isEmergency && (
         <div className="actions">
           {item.slot_id && <button disabled={busy || !item.can_confirm} onClick={() => decide(item.id, 'confirm')}>Confirm</button>}
@@ -111,8 +161,10 @@ function Dashboard({ onSessionExpired }) {
     setStatus('');
     try {
       await action();
+      return true;
     } catch (error) {
       setError(error.message);
+      return false;
     } finally {
       await refresh();
       setBusy(false);
@@ -142,6 +194,13 @@ function Dashboard({ onSessionExpired }) {
     });
   }
 
+  function clarify(id, fields) {
+    return run(async () => {
+      const item = await request('/api/requests/' + id + '/clarification', fields);
+      setStatus(item.note || 'Patient details updated. Review the appointment suggestion.');
+    });
+  }
+
   return (
     <main>
         <section className="intake" aria-labelledby="intake-title">
@@ -165,7 +224,7 @@ function Dashboard({ onSessionExpired }) {
           </div>
           {loading && <p role="status">Loading requests…</p>}
           {!loading && !error && !items.length && <p className="empty">No requests yet.</p>}
-          <div className="queue">{items.map(item => <RequestCard key={item.id} item={item} decide={decide} retry={retry} busy={busy} />)}</div>
+          <div className="queue">{items.map(item => <RequestCard key={item.id} item={item} decide={decide} retry={retry} clarify={clarify} busy={busy} />)}</div>
         </section>
     </main>
   );

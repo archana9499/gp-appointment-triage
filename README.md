@@ -42,7 +42,9 @@ Paste the five synthetic messages in the order listed in [the test fixtures](tes
 
 The backend seeds the seven supplied slots in SQLite. A validated OpenAI `check_availability` tool call provides the extracted information. The backend selects the closest available appointment for the requested clinician, preferring the requested day and then time of day. One model call per submission keeps costs down. Model errors leave requests pending for manual review. The backend also detects the assessment's stroke warning signs and escalates even when the API fails. [NHS stroke symptoms](https://www.nhs.uk/conditions/stroke/symptoms/)
 
-Confirm is a separate staff action and requires the patient's name, date of birth, phone number, and reason. If details are missing, ask the patient and submit a complete message. SQLite serialises decisions, enforces a unique slot per booking and clears competing pending suggestions when a slot is booked. Reject closes the request. The dashboard keeps rejected requests visible for staff reference.
+Confirm is a separate staff action and requires the patient's name, date of birth, phone number, and reason. Open **Request missing details** to copy the patient-facing message. When the patient replies, enter the supplied details and choose **Save and re-triage**. This updates the same request, preserves the original message, and leaves any outstanding fields empty. Each update uses one AI call. If it fails, the entered details are retained for **Retry AI triage**. Escalated requests have no clarification or booking controls.
+
+SQLite serialises decisions, enforces a unique slot per booking and clears competing pending suggestions when a slot is booked. Reject closes the request. The dashboard keeps rejected requests visible for staff reference.
 
 Open **Audit history** on a decided request to see who confirmed or rejected it and when (UTC). The audit event and decision commit together. Existing decisions made before audit logging have no audit entry.
 

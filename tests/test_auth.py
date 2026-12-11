@@ -23,6 +23,7 @@ def staff_client(tmp_path, monkeypatch):
     ("GET", "/api/requests", None),
     ("POST", "/api/requests", {"message": "Synthetic demo message"}),
     ("POST", "/api/requests/1/retry", None),
+    ("POST", "/api/requests/1/clarification", {"phone": "07700 900123"}),
     ("POST", "/api/requests/1/decision", {"decision": "confirm"}),
     ("POST", "/api/requests/1/decision", {"decision": "reject"}),
 ])

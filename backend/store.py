@@ -10,11 +10,28 @@ REVIEW_NOTE = "AI triage is unavailable or returned invalid data. Review the ori
 REQUIRED_DETAILS = {"name": "name", "date_of_birth": "date of birth", "phone": "phone number", "reason": "reason"}
 
 
-def missing_details(details):
+def missing_fields(details):
     return [
-        label for field, label in REQUIRED_DETAILS.items()
+        field for field in REQUIRED_DETAILS
         if not isinstance(details.get(field), str) or not details[field].strip()
     ]
+
+
+def missing_details(details):
+    return [REQUIRED_DETAILS[field] for field in missing_fields(details)]
+
+
+def clarification_for(details):
+    fields = missing_fields(details)
+    if not fields:
+        return None
+    labels = [REQUIRED_DETAILS[field] for field in fields]
+    requested = " and ".join((", ".join(labels[:-1]), labels[-1])) if len(labels) > 1 else labels[0]
+    return {
+        "fields": [{"name": field, "label": REQUIRED_DETAILS[field]} for field in fields],
+        "message": f"Hello, thank you for your appointment request. Please reply with your {requested} "
+                   "so we can review your request. Thank you.",
+    }
 
 
 def is_emergency(item):
@@ -110,7 +127,7 @@ class Store:
             return None, "The suggested slot has just been booked. Review this request manually."
         return slot_id, note
 
-    def retry(self, request_id, assess):
+    def update_triage(self, request_id, assess):
         with self.retry_lock:
             if request_id in self.retries_in_progress:
                 raise DecisionError("AI triage is already running for this request.")
@@ -120,19 +137,20 @@ class Store:
                 item = self._get(db, request_id)
                 if item is None:
                     raise KeyError(request_id)
-                if not item["can_retry"]:
-                    raise DecisionError("Only failed AI triage requests can be retried.")
+                if is_emergency(item):
+                    raise DecisionError("Emergency requests must be escalated immediately.")
             details, urgency, status, note, slot_id = assess(item)
             with self.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
-                slot_id, note = self._available_suggestion(db, slot_id, note)
-                cursor = db.execute(
-                    """UPDATE requests SET details = ?, urgency = ?, status = ?, note = ?, slot_id = ?
-                       WHERE id = ? AND status = 'pending' AND urgency = 'unknown' AND note = ?""",
-                    (json.dumps(details), urgency, status, note, slot_id, request_id, REVIEW_NOTE),
-                )
-                if cursor.rowcount != 1:
+                current = self._get(db, request_id)
+                if current is None or any(current[field] != item[field] for field in ("status", "urgency", "details")):
                     raise DecisionError("This request changed while AI triage was running.")
+                slot_id, note = self._available_suggestion(db, slot_id, note)
+                db.execute(
+                    """UPDATE requests SET details = ?, urgency = ?, status = ?, note = ?, slot_id = ?
+                       WHERE id = ?""",
+                    (json.dumps(details), urgency, status, note, slot_id, request_id),
+                )
                 return self._get(db, request_id)
         finally:
             with self.retry_lock:
@@ -152,13 +170,15 @@ class Store:
             return [self._serialize(row, audit.get(row["id"], [])) for row in rows]
 
     def decide(self, request_id, decision, staff_id):
-        with self.connect() as db:
+        with self.retry_lock, self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             item = self._get(db, request_id)
             if item is None:
                 raise KeyError(request_id)
             if is_emergency(item):
                 raise DecisionError("Emergency requests must be escalated and cannot be booked.")
+            if request_id in self.retries_in_progress:
+                raise DecisionError("AI triage is running for this request. Try again when it finishes.")
             if decision == "confirm":
                 if item["status"] == "booked":
                     return item
@@ -212,6 +232,10 @@ class Store:
         item["can_retry"] = (
             not emergency and item["status"] == "pending" and item["urgency"] == "unknown"
             and not item["slot_id"] and item["note"] == REVIEW_NOTE
+        )
+        item["clarification"] = (
+            clarification_for(details) if not emergency and item["status"] == "pending" and not item["can_retry"]
+            else None
         )
         return item
 
