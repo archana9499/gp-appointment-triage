@@ -66,6 +66,10 @@ class Store:
 
     def record(self, message, details, urgency, status, note, slot_id=None):
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if slot_id and db.execute("SELECT 1 FROM bookings WHERE slot_id = ?", (slot_id,)).fetchone():
+                slot_id = None
+                note = "The suggested slot has just been booked. Review this request manually."
             cursor = db.execute(
                 """INSERT INTO requests (message, details, urgency, status, note, slot_id)
                    VALUES (?, ?, ?, ?, ?, ?)""",
@@ -78,7 +82,7 @@ class Store:
             rows = db.execute(
                 """SELECT r.*, s.label AS slot_label FROM requests r
                    LEFT JOIN slots s ON s.id = r.slot_id
-                   ORDER BY CASE r.urgency WHEN 'emergency' THEN 0 WHEN 'urgent' THEN 1
+                   ORDER BY CASE r.urgency WHEN 'emergency' THEN 0 WHEN 'soon' THEN 1
                    WHEN 'unknown' THEN 2 ELSE 3 END, r.id DESC"""
             )
             return [self._serialize(row) for row in rows]
@@ -90,7 +94,7 @@ class Store:
             if item is None:
                 raise KeyError(request_id)
             if decision == "confirm":
-                if item["status"] == "confirmed":
+                if item["status"] == "booked":
                     return item
                 if item["status"] != "pending" or not item["slot_id"] or item["urgency"] == "emergency":
                     raise DecisionError("This request cannot be confirmed.")
@@ -100,14 +104,23 @@ class Store:
                     (request_id, item["slot_id"]),
                 )
                 if cursor.rowcount == 0:
-                    status, note = "needs_review", "That slot has been booked. Review this request manually."
+                    status, note = "pending", "That slot has been booked. Review this request manually."
                 else:
-                    status, note = "confirmed", "Appointment booked."
+                    status, note = "booked", "Appointment booked."
+                    db.execute(
+                        """UPDATE requests SET slot_id = NULL,
+                           note = 'The suggested slot has been booked. Review this request manually.'
+                           WHERE slot_id = ? AND status = 'pending' AND id <> ?""",
+                        (item["slot_id"], request_id),
+                    )
             else:
-                if item["status"] not in {"pending", "needs_review"}:
+                if item["status"] not in {"pending"}:
                     raise DecisionError("This request cannot be rejected.")
                 status, note = "rejected", "Request rejected by staff."
-            db.execute("UPDATE requests SET status = ?, note = ? WHERE id = ?", (status, note, request_id))
+            db.execute(
+                "UPDATE requests SET status = ?, note = ?, slot_id = ? WHERE id = ?",
+                (status, note, item["slot_id"] if status == "booked" else None, request_id),
+            )
             return self._get(db, request_id)
 
     @staticmethod
@@ -123,4 +136,5 @@ class Store:
             (request_id,),
         ).fetchone()
         return self._serialize(row) if row else None
+
 
