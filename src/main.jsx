@@ -18,9 +18,16 @@ async function request(path, body) {
   return response.json();
 }
 
-function RequestCard({ item, decide, busy }) {
+function RequestCard({ item, decide, retry, busy }) {
   const data = item.details;
-  const preference = [data.preferred_date || data.preferred_day, data.preferred_time].filter(Boolean).join(' ');
+  const preference = [
+    data.preference_text || data.preferred_date || data.preferred_day,
+    data.preferred_time,
+  ].filter(Boolean).join(' ');
+  const resolvedDate = data.preference_text && (
+    data.preferred_week_start ? 'week of ' + data.preferred_week_start : data.preferred_date
+  );
+  const isEmergency = item.status === 'escalated' || item.urgency === 'emergency' || data.urgency === 'Emergency';
   return (
     <article className={'card ' + item.status}>
       <div className="card-heading">
@@ -35,13 +42,13 @@ function RequestCard({ item, decide, busy }) {
           ['Date of birth', data.date_of_birth],
           ['Phone', data.phone],
           ['Clinician', data.clinician],
-          ['Preference', preference],
+          ['Preference', resolvedDate ? preference + ' (' + resolvedDate + ')' : preference],
           ['Reason', data.reason],
         ].map(([label, value]) => (
           <div key={label}><dt>{label}</dt><dd>{value || 'Not provided'}</dd></div>
         ))}
       </dl>
-      {item.slot_label && (
+      {item.slot_label && !isEmergency && (
         <p className="slot"><strong>{item.status === 'booked' ? 'Booked appointment' : 'Suggested appointment'}</strong>
           <span>{item.slot_label} · {data.clinician} · {item.slot_id}</span>
         </p>
@@ -51,9 +58,10 @@ function RequestCard({ item, decide, busy }) {
         <summary>Original message</summary>
         <p>{item.message}</p>
       </details>
-      {item.status === 'pending' && (
+      {item.status === 'pending' && !isEmergency && (
         <div className="actions">
-          {item.slot_id && <button disabled={busy} onClick={() => decide(item.id, 'confirm')}>Confirm</button>}
+          {item.slot_id && <button disabled={busy || !item.can_confirm} onClick={() => decide(item.id, 'confirm')}>Confirm</button>}
+          {item.can_retry && <button disabled={busy} onClick={() => retry(item.id)}>Retry AI triage</button>}
           <button className="secondary" disabled={busy} onClick={() => decide(item.id, 'reject')}>Reject</button>
         </div>
       )}
@@ -111,6 +119,13 @@ function App() {
     });
   }
 
+  function retry(id) {
+    run(async () => {
+      const item = await request('/api/requests/' + id + '/retry', {});
+      setStatus(item.note || 'Appointment suggestion ready for review.');
+    });
+  }
+
   return (
     <>
       <header><div className="header-inner"><div className="mark" aria-hidden="true">+</div><h1>GP appointment triage</h1></div></header>
@@ -136,7 +151,7 @@ function App() {
           </div>
           {loading && <p role="status">Loading requests…</p>}
           {!loading && !error && !items.length && <p className="empty">No requests yet.</p>}
-          <div className="queue">{items.map(item => <RequestCard key={item.id} item={item} decide={decide} busy={busy} />)}</div>
+          <div className="queue">{items.map(item => <RequestCard key={item.id} item={item} decide={decide} retry={retry} busy={busy} />)}</div>
         </section>
       </main>
     </>
