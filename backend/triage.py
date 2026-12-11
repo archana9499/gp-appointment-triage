@@ -4,7 +4,8 @@ from datetime import date, datetime
 from typing import Literal
 
 from openai import OpenAI, OpenAIError
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
+from openai.types.chat import ChatCompletion
+from pydantic import BaseModel, ConfigDict, field_validator
 
 DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 EMERGENCY_NOTE = "Advise calling 999 immediately."
@@ -83,6 +84,10 @@ def openai_extract(message):
             tool_choice={"type": "function", "function": {"name": "check_availability"}},
             parallel_tool_calls=False,
         )
+    if not isinstance(result, ChatCompletion):
+        raise ValueError("Expected a chat completion")
+    # The SDK can construct best-effort response objects from unexpected response JSON.
+    result = ChatCompletion.model_validate(result.model_dump(warnings=False))
     if len(result.choices) != 1:
         raise ValueError("Expected one model choice")
     choice = result.choices[0]
@@ -117,7 +122,7 @@ def check_availability(store, details):
             value for value in (details.preferred_date or details.preferred_day, details.preferred_time) if value
         )
         return slot["id"], f"{preference.capitalize()} is unavailable. Alternative offered."
-    return slot["id"], "Suggested appointment."
+    return slot["id"], ""
 
 
 def safe_patient_facts(details, message):
@@ -151,7 +156,7 @@ def triage(store, message, extract=openai_extract):
     suspected_stroke = bool(STROKE_FACE.search(clean_message) and STROKE_SPEECH.search(clean_message))
     try:
         details = safe_patient_facts(extract(clean_message), clean_message)
-    except (OpenAIError, ValueError, ValidationError):
+    except (OpenAIError, ValueError):
         if suspected_stroke:
             return store.record(message, {}, "emergency", "escalated", STROKE_NOTE)
         return store.record(message, {}, "unknown", "pending", REVIEW_NOTE)
