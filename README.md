@@ -44,6 +44,8 @@ The backend seeds the seven supplied slots in SQLite. A validated OpenAI `check_
 
 Confirm is a separate staff action and requires the patient's name, date of birth, phone number, and reason. If details are missing, ask the patient and submit a complete message. SQLite serialises decisions, enforces a unique slot per booking and clears competing pending suggestions when a slot is booked. Reject closes the request. The dashboard keeps rejected requests visible for staff reference.
 
+Open **Audit history** on a decided request to see who confirmed or rejected it and when (UTC). The audit event and decision commit together. Existing decisions made before audit logging have no audit entry.
+
 Use **Retry AI triage** for a failed AI request. Each retry makes one AI call and updates the same request ID. The local single-worker server blocks overlapping retries for the same request. Successful, rejected, and escalated requests are ineligible for retry.
 
 ## Tests

@@ -60,6 +60,19 @@ function RequestCard({ item, decide, retry, busy }) {
         <summary>Original message</summary>
         <p>{item.message}</p>
       </details>
+      {item.audit.length > 0 && (
+        <details>
+          <summary>Audit history</summary>
+          <ul>
+            {item.audit.map(event => (
+              <li key={event.action}>
+                {event.action === 'confirm' ? 'Confirmed' : 'Rejected'} by {event.staff_id}{' · '}
+                <time dateTime={event.occurred_at}>{event.occurred_at.replace('T', ' ').replace('Z', ' UTC')}</time>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
       {item.status === 'pending' && !isEmergency && (
         <div className="actions">
           {item.slot_id && <button disabled={busy || !item.can_confirm} onClick={() => decide(item.id, 'confirm')}>Confirm</button>}

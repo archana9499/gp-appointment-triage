@@ -2,7 +2,7 @@ import json
 import secrets
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime, timedelta
 from threading import Barrier, Event
 from unittest.mock import Mock
 
@@ -252,7 +252,7 @@ def test_sqlite_enforces_unique_slot_even_outside_decision_endpoint(client):
     _, _, store = client
     first = store.record("Synthetic request one", SARAH, "routine", "pending", "", "S1")
     second = store.record("Synthetic request two", RAJ, "routine", "pending", "", "S1")
-    store.decide(first["id"], "confirm")
+    store.decide(first["id"], "confirm", "test-reception")
     with pytest.raises(sqlite3.IntegrityError, match="bookings.slot_id"):
         with store.connect() as db:
             db.execute("INSERT INTO bookings (request_id, slot_id) VALUES (?, ?)", (second["id"], "S1"))
@@ -326,4 +326,34 @@ def test_legacy_requests_display_original_relative_phrase(client):
     assert item["details"]["preference_text"] == "today"
     assert item["details"]["preferred_day"] is None
     assert item["details"].get("reference_date") is None
+
+
+def test_staff_decisions_include_utc_audit_and_idempotent_confirm(client):
+    api, _, store = client
+    confirmed = store.record("Synthetic request one", SARAH, "routine", "pending", "", "S1")
+    rejected = store.record("Synthetic request two", RAJ, "routine", "pending", "", "S2")
+    assert decide(api, confirmed, "confirm").status_code == 200
+    assert decide(api, confirmed, "confirm").status_code == 200
+    assert decide(api, rejected, "reject").status_code == 200
+    for item in api.get("/api/requests").json():
+        event, = item["audit"]
+        assert event["request_id"] == item["id"]
+        assert event["staff_id"] == "test-reception"
+        assert event["action"] == ("confirm" if item["id"] == confirmed["id"] else "reject")
+        assert datetime.fromisoformat(event["occurred_at"]).utcoffset() == timedelta(0)
+
+
+@pytest.mark.parametrize("action", ["confirm", "reject"])
+def test_audit_failure_rolls_back_the_entire_decision(client, action):
+    _, _, store = client
+    item = store.record("Synthetic request", SARAH, "routine", "pending", "", "S1")
+    with store.connect() as db:
+        db.execute("""CREATE TRIGGER fail_audit BEFORE INSERT ON decision_audit
+                      BEGIN SELECT RAISE(ABORT, 'test audit failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="test audit failure"):
+        store.decide(item["id"], action, "test-reception")
+    original, = store.list_requests()
+    assert (original["status"], original["slot_id"], original["audit"]) == ("pending", "S1", [])
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM bookings").fetchone()[0] == 0
 

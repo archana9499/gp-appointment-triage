@@ -126,10 +126,10 @@ def create_app(db_path=None, extract=openai_extract):
         except DecisionError as error:
             raise HTTPException(status_code=409, detail=str(error)) from None
 
-    @app.post("/api/requests/{request_id}/decision", dependencies=[Depends(require_staff)])
-    def decide(request_id: int, body: Decision):
+    @app.post("/api/requests/{request_id}/decision")
+    def decide(request_id: int, body: Decision, staff_id: str = Depends(require_staff)):
         try:
-            return app.state.store.decide(request_id, body.decision)
+            return app.state.store.decide(request_id, body.decision, staff_id)
         except KeyError:
             raise HTTPException(status_code=404, detail="Request not found.") from None
         except DecisionError as error:

@@ -44,6 +44,13 @@ CREATE TABLE IF NOT EXISTS bookings (
     slot_id TEXT NOT NULL UNIQUE REFERENCES slots(id),
     booked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS decision_audit (
+    request_id INTEGER NOT NULL REFERENCES requests(id),
+    staff_id TEXT NOT NULL REFERENCES staff(id),
+    action TEXT NOT NULL CHECK (action IN ('confirm', 'reject')),
+    occurred_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (request_id, action)
+);
 """
 
 
@@ -139,9 +146,12 @@ class Store:
                    ORDER BY CASE r.urgency WHEN 'emergency' THEN 0 WHEN 'soon' THEN 1
                    WHEN 'unknown' THEN 2 ELSE 3 END, r.id DESC"""
             )
-            return [self._serialize(row) for row in rows]
+            audit = {}
+            for event in db.execute("SELECT * FROM decision_audit ORDER BY occurred_at"):
+                audit.setdefault(event["request_id"], []).append(dict(event))
+            return [self._serialize(row, audit.get(row["id"], [])) for row in rows]
 
-    def decide(self, request_id, decision):
+    def decide(self, request_id, decision, staff_id):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             item = self._get(db, request_id)
@@ -179,11 +189,17 @@ class Store:
                 "UPDATE requests SET status = ?, note = ?, slot_id = ? WHERE id = ?",
                 (status, note, item["slot_id"] if status == "booked" else None, request_id),
             )
+            if status in {"booked", "rejected"}:
+                db.execute(
+                    "INSERT INTO decision_audit (request_id, staff_id, action) VALUES (?, ?, ?)",
+                    (request_id, staff_id, decision),
+                )
             return self._get(db, request_id)
 
     @staticmethod
-    def _serialize(row):
+    def _serialize(row, audit):
         item = dict(row)
+        item["audit"] = audit
         item["details"] = json.loads(item["details"])
         details = item["details"]
         if "reference_date" not in details and (original := relative_preference(item["message"])):
@@ -205,6 +221,11 @@ class Store:
                LEFT JOIN slots s ON s.id = r.slot_id WHERE r.id = ?""",
             (request_id,),
         ).fetchone()
-        return self._serialize(row) if row else None
+        if row is None:
+            return None
+        audit = db.execute(
+            "SELECT * FROM decision_audit WHERE request_id = ? ORDER BY occurred_at", (request_id,)
+        )
+        return self._serialize(row, [dict(event) for event in audit])
 
 
